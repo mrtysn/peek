@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+# DESC: Interactive screenshot + local LLM analysis (wraps peekaboo)
+"""peek — interactive wrapper for Peekaboo screenshot + local LLM analysis."""
+
+import json
+import readline  # noqa: F401 — enables line editing in input()
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.text import Text
+
+PEEKABOO = Path.home() / ".local" / "bin" / "peekaboo"
+PEEK_DIR = Path.home() / ".peek"
+SCREENSHOT_DIR = PEEK_DIR / "screenshots"
+CONFIG_FILE = PEEK_DIR / "config.json"
+SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_RECENT = 10
+
+# System processes that never have meaningful windows
+HIDDEN_BUNDLES = {
+    "com.apple.controlcenter",
+    "com.apple.dock",
+    "com.apple.notificationcenterui",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.systempreferences",
+}
+
+
+def load_config():
+    if CONFIG_FILE.exists():
+        return json.loads(CONFIG_FILE.read_text())
+    return {}
+
+
+CONFIG = load_config()
+
+console = Console()
+
+BANNER = r"""
+ ____            _
+|  _ \ ___  ___ | | __
+| |_) / _ \/ _ \| |/ /
+|  __/  __/  __/|   <
+|_|   \___|\___|_|\_\
+"""
+
+HAS_FZF = shutil.which("fzf") is not None
+
+
+def show_banner():
+    console.print(Text(BANNER, style="bold blue"))
+    console.print("  [dim]Screenshot + local LLM analysis[/dim]")
+    console.print()
+
+
+def fzf_pick(items, header, *, allow_multi=False):
+    """Pick from a list using fzf. Returns selected index or None."""
+    if not items:
+        return None
+
+    # Build fzf input: "index\tlabel" — display only label
+    fzf_input = "\n".join(f"{i}\t{label}" for i, label in enumerate(items))
+
+    cmd = [
+        "fzf",
+        "--with-nth=2..",
+        "--delimiter=\t",
+        f"--header={header}",
+        "--height=~50%",
+        "--reverse",
+        "--color=header:blue,pointer:green,marker:green,prompt:blue",
+        "--prompt=  ❯ ",
+        "--pointer=▸",
+    ]
+    if allow_multi:
+        cmd += ["--multi", "--marker=✓", "--bind=ctrl-a:toggle-all"]
+
+    result = subprocess.run(
+        cmd,
+        input=fzf_input,
+        capture_output=True,
+        text=True,
+    )
+
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+
+    if allow_multi:
+        indices = []
+        for line in result.stdout.strip().splitlines():
+            indices.append(int(line.split("\t", 1)[0]))
+        return indices
+
+    return int(result.stdout.strip().split("\t", 1)[0])
+
+
+def numbered_pick(items, title):
+    """Fallback numbered menu when fzf is unavailable."""
+    console.print(f"  [bold blue]{title}[/bold blue]")
+    console.print()
+    for i, label in enumerate(items):
+        console.print(f"  [dim]{i + 1:>3}[/dim]  {label}")
+    console.print()
+    console.print("  [dim]Enter number or q to quit:[/dim]")
+
+    try:
+        choice = input("  ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+    if choice.lower() == "q" or not choice:
+        return None
+
+    try:
+        idx = int(choice) - 1
+        if 0 <= idx < len(items):
+            return idx
+    except ValueError:
+        pass
+
+    console.print("  [red]✗[/red] Invalid selection.")
+    return None
+
+
+def pick(items, header, title=None):
+    """Pick from a list using fzf, with numbered fallback."""
+    if HAS_FZF:
+        return fzf_pick(items, header)
+    return numbered_pick(items, title or header)
+
+
+def get_recent_screenshots():
+    """Get recent screenshots sorted by modification time, newest first."""
+    files = sorted(SCREENSHOT_DIR.glob("*.png"), key=lambda f: f.stat().st_mtime, reverse=True)
+    return files[:MAX_RECENT]
+
+
+def pick_recent_screenshot():
+    """Show recent screenshots and let user pick one."""
+    files = get_recent_screenshots()
+    if not files:
+        console.print("  [dim]No recent screenshots found.[/dim]")
+        return None
+
+    labels = []
+    for f in files:
+        mtime = datetime.fromtimestamp(f.stat().st_mtime)
+        age = datetime.now() - mtime
+        if age.total_seconds() < 60:
+            ago = "just now"
+        elif age.total_seconds() < 3600:
+            ago = f"{int(age.total_seconds() / 60)}m ago"
+        elif age.total_seconds() < 86400:
+            ago = f"{int(age.total_seconds() / 3600)}h ago"
+        else:
+            ago = f"{int(age.total_seconds() / 86400)}d ago"
+        name = f.stem.rsplit("_", 2)[0].replace("_", " ").title()
+        labels.append(f"{name}  ({ago})")
+
+    idx = pick(labels, "Select screenshot  ·  ENTER confirm  ·  ESC cancel", "Recent Screenshots")
+    if idx is None:
+        return None
+    return files[idx]
+
+
+def get_apps():
+    result = subprocess.run(
+        [str(PEEKABOO), "list", "apps", "--json-output"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        console.print(f"  [red]✗[/red] Failed to list apps: {result.stderr.strip()}")
+        sys.exit(1)
+
+    data = json.loads(result.stdout)
+    apps = data["data"]["applications"]
+    blocklist = {name.lower() for name in CONFIG.get("blocklist", [])}
+    allowlist = {name.lower() for name in CONFIG.get("allowlist", [])}
+
+    filtered = []
+    for a in apps:
+        if a["bundle_id"] in HIDDEN_BUNDLES or a["window_count"] == 0:
+            continue
+        name = a["app_name"].lower()
+        if allowlist and name not in allowlist:
+            continue
+        if name in blocklist:
+            continue
+        filtered.append(a)
+    return filtered
+
+
+def pick_app(apps):
+    has_recent = len(get_recent_screenshots()) > 0
+
+    labels = []
+    if has_recent:
+        labels.append("📷 Recent Screenshots...")
+    for app in apps:
+        active = " *" if app["is_active"] else ""
+        labels.append(f"{app['app_name']}{active}")
+
+    offset = 1 if has_recent else 0
+
+    idx = pick(labels, "Select app  ·  ENTER confirm  ·  ESC cancel", "Running Applications")
+    if idx is None:
+        sys.exit(0)
+
+    if has_recent and idx == 0:
+        return ("recent", None)
+    return ("app", apps[idx - offset])
+
+
+def capture(app_name):
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_name = "".join(c for c in app_name if unicodedata.category(c)[0] != "C")
+    safe_name = re.sub(r"[^a-zA-Z0-9]+", "_", safe_name).strip("_").lower()
+    path = SCREENSHOT_DIR / f"{safe_name}_{ts}.png"
+
+    result = subprocess.run(
+        [str(PEEKABOO), "image", "--app", app_name, "--path", str(path)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        console.print(f"  [red]✗[/red] Capture failed: {result.stderr.strip()}")
+        return None
+
+    console.print(f"  [green]✓[/green] Screenshot saved: [link=file://{path}]{path}[/link]")
+    return path
+
+
+def analyze(image_path, question):
+    result = subprocess.run(
+        [str(PEEKABOO), "analyze", str(image_path), question, "--json-output"],
+        capture_output=True, text=True, timeout=180,
+    )
+    if result.returncode != 0:
+        console.print(f"  [red]✗[/red] Analysis failed: {result.stderr.strip()}")
+        return None
+
+    data = json.loads(result.stdout)
+    return data["data"]["analysis_text"]
+
+
+def question_loop(image_path):
+    while True:
+        console.print()
+        try:
+            console.print("  [bold]Ask:[/bold]")
+            q = input("  ")
+        except (EOFError, KeyboardInterrupt):
+            console.print()
+            break
+
+        if not q.strip():
+            break
+
+        with console.status("  Analyzing...", spinner="dots"):
+            answer = analyze(image_path, q)
+
+        if answer:
+            console.print()
+            console.print(Panel(answer.strip(), title="[bold green]Answer[/bold green]", border_style="green", padding=(1, 2)))
+
+
+def main():
+    show_banner()
+
+    apps = get_apps()
+    if not apps:
+        console.print("  [red]✗[/red] No applications with visible windows found.")
+        sys.exit(1)
+
+    choice_type, choice_data = pick_app(apps)
+
+    if choice_type == "recent":
+        path = pick_recent_screenshot()
+        if not path:
+            sys.exit(0)
+        console.print(f"  [green]✓[/green] Using: [link=file://{path}]{path}[/link]")
+    else:
+        with console.status(f"  Capturing {choice_data['app_name']}...", spinner="dots"):
+            path = capture(choice_data["app_name"])
+        if not path:
+            sys.exit(1)
+
+    question_loop(path)
+    console.print()
+    console.print("  [green]✓[/green] Done.")
+
+
+if __name__ == "__main__":
+    main()
